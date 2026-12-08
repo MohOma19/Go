@@ -10,7 +10,6 @@ from threading import Lock
 import requests
 from pathvalidate import sanitize_filename
 
-
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s][%(funcName)20s()][%(levelname)-8s]: %(message)s",
@@ -18,52 +17,39 @@ logging.basicConfig(
 )
 logger = logging.getLogger("GoFile")
 
-
-# ---- NEW: dynamic token generation constants ----
-# The hash is: sha256(f"{UA}::{LANG}::{accountToken}::{window}::{salt}")
-# - UA and LANG MUST match the headers sent with every request, or the server rejects it.
-# - window = unix_time // 14400  (rotates every 4 hours)
-# - salt lives in gofile.io's wt.obf.js; override via env var if it rotates.
+# ---- Corrected constants ----
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/124.0.0.0 Safari/537.36"
 )
-LANGUAGE = "en-US"
+# GoFile validates against the X-BL header, not Accept-Language
+LANGUAGE = os.environ.get("GOFILE_LANGUAGE", "en-US")
 WEBSITE_TOKEN_SALT = os.environ.get("GOFILE_WT_SALT", "9844d94d963d30")
 
+# Headers that must match the token hash inputs
 BASE_HEADERS = {
     "User-Agent": USER_AGENT,
-    "Accept-Language": LANGUAGE,
+    "X-BL": LANGUAGE,
 }
-
 
 class File:
     def __init__(self, link: str, dest: str):
         self.link = link
         self.dest = dest
 
-    def __str__(self):
-        return f"{self.dest} ({self.link})"
-
-
 class Downloader:
     def __init__(self, token):
         self.token = token
-
     def get_download_link(self, file: File):
-        # The API 'link' field is already a direct download URL.
         return file.link
-
 
 class GoFileMeta(type):
     _instances = {}
-
     def __call__(cls, *args, **kwargs):
         if cls not in cls._instances:
             cls._instances[cls] = super().__call__(*args, **kwargs)
         return cls._instances[cls]
-
 
 class GoFile(metaclass=GoFileMeta):
     def __init__(self) -> None:
@@ -85,15 +71,15 @@ class GoFile(metaclass=GoFileMeta):
             else:
                 raise Exception(f"cannot get token: {data}")
 
-    # ---- REPLACED: no more scraping global.js ----
-    def update_wt(self) -> None:
-        if self.wt == "":
+    def update_wt(self, window_offset: int = 0) -> None:
+        """Compute the X-Website-Token. window_offset adjusts the 4-hour bucket."""
+        if self.wt == "" or window_offset != 0:
             if not self.token:
                 raise Exception("call update_token() before update_wt()")
-            window = int(time.time()) // 14400
+            window = (int(time.time()) // 14400) + window_offset
             raw = f"{USER_AGENT}::{LANGUAGE}::{self.token}::{window}::{WEBSITE_TOKEN_SALT}"
             self.wt = hashlib.sha256(raw.encode()).hexdigest()
-            logger.info(f"computed wt: {self.wt}")
+            logger.info(f"computed wt (offset={window_offset}): {self.wt}")
 
     def execute(self, dir: str, content_id: str = None, url: str = None,
                 password: str = None, excludes: list[str] = None) -> None:
@@ -117,15 +103,30 @@ class GoFile(metaclass=GoFileMeta):
             headers = {
                 **BASE_HEADERS,
                 "Authorization": "Bearer " + self.token,
-                "X-Website-Token": self.wt,          # send as header too
+                "X-Website-Token": self.wt,
+                "Accept": "*/*",
+                "Origin": "https://gofile.io",
+                "Referer": "https://gofile.io/",
             }
-            endpoint = (
-                f"https://api.gofile.io/contents/{content_id}"
-                f"?wt={self.wt}&cache=true&password={hash_password}"
-            )
-            data = requests.get(endpoint, headers=headers, timeout=30).json()
+            params = {
+                "wt": self.wt,
+                "cache": "true",
+                "password": hash_password,
+            }
+            endpoint = f"https://api.gofile.io/contents/{content_id}"
+            r = requests.get(endpoint, headers=headers, params=params, timeout=30)
+            data = r.json()
 
-            if data["status"] != "ok":
+            # If token rejected due to time-bucket boundary, retry with previous window
+            if data.get("status") == "error-notPremium":
+                logger.warning("error-notPremium received, retrying with previous time window...")
+                self.update_wt(window_offset=-1)
+                headers["X-Website-Token"] = self.wt
+                params["wt"] = self.wt
+                r = requests.get(endpoint, headers=headers, params=params, timeout=30)
+                data = r.json()
+
+            if data.get("status") != "ok":
                 logger.error(f"api error: {data}")
                 return files
 
@@ -138,7 +139,6 @@ class GoFile(metaclass=GoFileMeta):
                 dir = os.path.join(dir, sanitize_filename(dirname))
                 for cid, child in data["data"]["children"].items():
                     if child["type"] == "folder":
-                        # recurse with fresh wt if window rolled over
                         self.wt = ""
                         files.extend(self.get_files(
                             dir=dir, content_id=cid,
@@ -173,7 +173,6 @@ class GoFile(metaclass=GoFileMeta):
         else:
             logger.error("invalid parameters")
         return files
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
